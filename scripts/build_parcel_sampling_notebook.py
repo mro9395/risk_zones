@@ -21,7 +21,7 @@ Draw parcels near each listed risk boundary. At a selected parcel, list its elig
 ''')
 
 code('''# Run this cell in a fresh Colab runtime.
-%pip -q install geopandas pyogrio shapely folium
+%pip -q install geopandas pyogrio shapely folium openpyxl
 
 from pathlib import Path
 import hashlib, json, math
@@ -29,6 +29,9 @@ import numpy as np
 import pandas as pd
 import geopandas as gpd
 import folium
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.worksheet.datavalidation import DataValidation
 from IPython.display import display
 
 try:
@@ -51,7 +54,9 @@ RUN_LABEL = 'study_2026'  # keep this unchanged when adding clusters
 OUTPUT_BASE = PROJECT_ROOT / 'data/output/parcel_household_sample' / RUN_LABEL
 DRAW_STAGE = 1  # use 2 only for the optional later expansion
 RUN_DRAW = True
-STAGE1_RESERVES_CSV = OUTPUT_BASE / 'stage1/reserve_parcel_order.csv'
+STAGE1_FIELDWORK = OUTPUT_BASE / 'stage1/fieldwork.xlsm'
+DCE_READY = False  # set True after entering all existing paper DCE blocks in Contacts
+DCE_SEED = 20261126
 
 EXPECTED_PRIMARY_CLUSTERS = 12
 BOUNDARY_BAND_M = 20.0
@@ -98,17 +103,20 @@ display(cluster_summary(review, frame, None, quota_per_side, primary_ids))
 
 md('''## Draw and fieldwork
 
-The table shows every cluster in Parcel Review. The initial release is about 200 parcels across 12 clusters; the 50% response rate estimates later reserve use. If a parcel is ineligible, mark the next parcel on the same cluster and side `released=true` in `reserve_parcel_order.csv`. `random_order` ranks parcels. `household_draw_u` is a separate random number: with `H` eligible households, interview household number `floor(household_draw_u × H) + 1` from a fixed listing order.
+The workbook `stage1/fieldwork.xlsm` has Contacts and Reserves tabs. Enter your existing paper DCE blocks in Contacts first, then set `DCE_READY=True` and rerun. If a parcel is ineligible, mark the next parcel on the same cluster and side `released=true` in Reserves. With `H` eligible households, interview household number `floor(hh_random × H) + 1` from a fixed listing order.
 ''')
 
 code('''if RUN_DRAW:
     draw, stage_dir, added, reused, migrated, rebalanced = incremental_draw(
         frame, clusters, OUTPUT_BASE, DRAW_STAGE, quota_per_side, RANDOM_SEED,
         primary_probabilities,
-        STAGE1_RESERVES_CSV if DRAW_STAGE == 2 else None)
-    released_ids = (load_released_reserves(STAGE1_RESERVES_CSV,draw)
+        STAGE1_FIELDWORK if DRAW_STAGE == 2 else None)
+    released_ids = (load_released_reserves(STAGE1_FIELDWORK,draw)
                     if DRAW_STAGE == 1 else set())
-    save_field_outputs(review, draw, stage_dir, released_ids)
+    prior_contacts = (read_book_sheet(STAGE1_FIELDWORK,'Contacts') if DRAW_STAGE == 2
+                      else None)
+    save_field_outputs(review, draw, stage_dir, released_ids,
+                       DCE_READY, DCE_SEED, prior_contacts)
     summary = cluster_summary(review, frame, draw, quota_per_side, primary_ids)
     summary.to_csv(stage_dir/'cluster_sampling_summary.csv',index=False)
     print('New cluster draws:', added, '| Preserved cluster draws:', reused)
@@ -118,7 +126,7 @@ code('''if RUN_DRAW:
         print('Balanced inside/outside selections using saved random ranks:', rebalanced)
     print('Selected parcels:', int(draw.selected.sum()), '| Reserves:', int((~draw.selected).sum()))
     display(summary)
-    print('Outputs:', stage_dir)
+    print('Editable workbook:', stage_dir/'fieldwork.xlsm')
 else:
     draw = None
     print('Set RUN_DRAW=True to save the random selection.')

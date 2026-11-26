@@ -1,5 +1,67 @@
 """Helpers embedded in the standalone parcel-to-household sampling notebook."""
 
+FIELD_COLUMNS = ['parcel_id','cluster_id','boundary_side','draw_order','hh_random',
+                 'release','hh_count','hh_number','hh_id','attempts','outcome',
+                 'survey_id','dce_block','notes']
+OUTCOMES = ['No response','Reject participation','Agreed, but return later',
+            'Incomplete survey','Complete survey','Not a house','Not accessible','Other']
+
+
+def read_book_sheet(path, name):
+    if not path.exists():
+        return pd.DataFrame()
+    book = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if name not in book.sheetnames:
+            return pd.DataFrame()
+        rows = list(book[name].values)
+        if not rows:
+            return pd.DataFrame()
+        headers = list(rows[0])
+        width = next((i for i, value in enumerate(headers) if value is None), len(headers))
+        return pd.DataFrame([row[:width] for row in rows[1:]],
+                            columns=headers[:width]).dropna(how='all')
+    finally:
+        book.close()
+
+
+def write_book_sheet(path, name, table):
+    book = load_workbook(path, keep_vba=True) if path.exists() else Workbook()
+    if name in book.sheetnames:
+        old = book[name]
+        book.remove(old)
+    sheet = book.create_sheet(name)
+    for row in [list(table.columns), *table.itertuples(index=False, name=None)]:
+        sheet.append([None if pd.isna(value) else value for value in row])
+    sheet.freeze_panes = 'A2'
+    sheet.auto_filter.ref = sheet.dimensions
+    for cell in sheet[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = PatternFill('solid', fgColor='23445B')
+    for column in sheet.columns:
+        letter = column[0].column_letter
+        sheet.column_dimensions[letter].width = min(33, max(13, max(len(str(c.value or '')) for c in column[:80]) + 2))
+    if name == 'Contacts':
+        for index, value in enumerate(OUTCOMES, start=2):
+            sheet.cell(index, 16, value)
+        sheet.column_dimensions['P'].hidden = True
+        for header, formula in [('outcome', '$P$2:$P$9'), ('dce_block', '"A,B,C"')]:
+            idx = FIELD_COLUMNS.index(header) + 1
+            letter = sheet.cell(1, idx).column_letter
+            rule = DataValidation(type='list', formula1=formula, allow_blank=True)
+            sheet.add_data_validation(rule)
+            rule.add(f'{letter}2:{letter}10000')
+    elif name == 'Reserves':
+        idx = list(table.columns).index('released') + 1
+        letter = sheet.cell(1, idx).column_letter
+        rule = DataValidation(type='list', formula1='"false,true"', allow_blank=False)
+        sheet.add_data_validation(rule)
+        rule.add(f'{letter}2:{letter}10000')
+    if 'Sheet' in book.sheetnames and len(book.sheetnames) > 1:
+        book.remove(book['Sheet'])
+    book.save(path)
+    book.close()
+
 def load_parcel_frame(review_path, boundary_band_m):
     review = gpd.read_file(review_path, layer='parcel_review', fid_as_index=True)
     clusters = gpd.read_file(review_path, layer='study_clusters').set_index('cluster_id')
@@ -58,14 +120,23 @@ def cluster_frame_hash(cluster_frame, cluster_geometry):
 
 def load_released_reserves(path, prior):
     if path is None or not path.exists():
-        raise ValueError('Stage 1 reserve_parcel_order.csv is required for Stage 2.')
-    released = pd.read_csv(path, dtype=str)
+        raise ValueError('Stage 1 fieldwork workbook is required for Stage 2.')
+    released = read_book_sheet(path, 'Reserves')
     if not {'parcel_id','released'} <= set(released) or released.parcel_id.isna().any() or released.parcel_id.str.upper().duplicated().any():
         raise ValueError('Reserve list needs unique parcel_id values and a released column.')
-    flags = released.released.fillna('').str.strip().str.lower()
+    flags = released.released.fillna('').astype(str).str.strip().str.lower()
     if not flags.isin({'','false','true','0','1','no','yes'}).all():
         raise ValueError('Use true/false in the reserve list released column.')
     released_ids = set(released.loc[flags.isin({'true','1','yes'}),'parcel_id'].str.upper())
+    if {'cluster_id','boundary_side','reserve_rank'} <= set(released):
+        ordered = released.assign(_flag=flags.isin({'true','1','yes'}),
+                                  _rank=pd.to_numeric(released.reserve_rank,errors='coerce'))
+        if ordered._rank.isna().any():
+            raise ValueError('Reserve ranks must be numeric.')
+        for _, group in ordered.groupby(['cluster_id','boundary_side']):
+            group = group.sort_values('_rank')
+            if group._flag.cumsum().max() and group.loc[group._flag,'_rank'].max() > len(group.loc[group._flag]):
+                raise ValueError('Release reserves in rank order within each cluster and side.')
     prior_selected = prior.selected.astype(str).str.lower().eq('true')
     reserve_ids = set(prior.loc[~prior_selected,'parcel_id'].str.upper())
     if not released_ids <= reserve_ids:
@@ -253,14 +324,15 @@ def incremental_draw(frame, clusters, output_base, stage, quota_per_side, seed,
         json.dumps(metadata,indent=2), encoding='utf-8')
     reserves = draw.loc[~draw.selected].sort_values(['cluster_id','boundary_side','random_order']).copy()
     reserves['reserve_rank'] = reserves.random_order - reserves.selected_quota
-    reserve_path = stage_dir/'reserve_parcel_order.csv'
+    reserve_path = stage_dir/'fieldwork.xlsm'
     old_flags = {}
     if reserve_path.exists():
-        previous = pd.read_csv(reserve_path, dtype=str)
+        previous = read_book_sheet(reserve_path, 'Reserves')
         if 'released' in previous and 'parcel_id' in previous:
-            old_flags = dict(zip(previous.parcel_id.str.upper(),previous.released.fillna('')))
+            old_flags = dict(zip(previous.parcel_id.astype(str).str.upper(),previous.released.fillna('')))
     reserves['released'] = reserves.parcel_id.str.upper().map(old_flags).fillna('false')
-    reserves.to_csv(reserve_path, index=False)
+    reserve_columns = ['parcel_id','cluster_id','boundary_side','random_order','reserve_rank','released']
+    write_book_sheet(reserve_path, 'Reserves', reserves[reserve_columns])
     return draw, stage_dir, added, reused, migrated, rebalanced
 
 
@@ -286,32 +358,83 @@ def cluster_summary(review, frame, draw, quota_per_side, primary_ids):
     return pd.DataFrame(rows)
 
 
-def save_field_outputs(review, draw, stage_dir, released_ids=None):
+def save_field_outputs(review, draw, stage_dir, released_ids=None,
+                       dce_ready=False, dce_seed=20261126, prior_contacts=None):
     released_ids = set(released_ids or [])
-    contact_path = stage_dir / 'field_contact_log_template.csv'
+    contact_path = stage_dir / 'fieldwork.xlsm'
     fielded = draw.loc[draw.selected | draw.parcel_id.str.upper().isin(released_ids)].copy()
     fielded['release_type'] = np.where(fielded.selected,'initial','reserve')
-    columns = ['parcel_id','cluster_id','boundary_side','random_order','household_draw_u','release_type',
-               'eligible_households_count','chosen_household_number','chosen_household_id',
-               'eligibility','contact_attempts','contact_outcome','survey_id']
-    contact = fielded[columns[:6]].copy()
-    for name in columns[6:]:
+    contact = fielded[['parcel_id','cluster_id','boundary_side','random_order',
+                       'household_draw_u','release_type']].rename(columns={
+                           'random_order':'draw_order','household_draw_u':'hh_random',
+                           'release_type':'release'}).copy()
+    for name in FIELD_COLUMNS[6:]:
         contact[name] = ''
-    if contact_path.exists():
-        previous = pd.read_csv(contact_path,dtype=str)
-        removed = previous.loc[~previous.parcel_id.isin(contact.parcel_id)].copy()
-        if len(removed) and any(removed.get(name,pd.Series(dtype=str)).notna().any()
-                                for name in columns[6:]):
-            raise ValueError('Field entries would be removed from the contact log; review them first.')
-        previous = previous.loc[previous.parcel_id.isin(contact.parcel_id)].copy()
-        editable = columns[6:]
-        contact = contact.set_index('parcel_id')
-        previous = previous.set_index('parcel_id')
-        for name in editable:
+    previous = read_book_sheet(contact_path, 'Contacts')
+    if previous.empty and not contact_path.exists():
+        legacy = stage_dir/'field_contact_log_template.csv'
+        if legacy.exists():
+            previous = pd.read_csv(legacy, dtype=str).rename(columns={
+                'random_order':'draw_order','household_draw_u':'hh_random',
+                'release_type':'release','eligible_households_count':'hh_count',
+                'chosen_household_number':'hh_number','chosen_household_id':'hh_id',
+                'contact_attempts':'attempts','contact_outcome':'outcome'})
+            if 'eligibility' in previous and previous.eligibility.notna().any():
+                raise ValueError('Legacy eligibility entries need manual migration before dropping that column.')
+    if not previous.empty:
+        previous.parcel_id = previous.parcel_id.astype(str)
+        if previous.parcel_id.str.upper().duplicated().any():
+            raise ValueError('Duplicate parcel ID in Contacts.')
+        removed = previous.loc[~previous.parcel_id.str.upper().isin(contact.parcel_id.str.upper())]
+        if len(removed) and removed[[c for c in FIELD_COLUMNS[6:] if c in removed]].notna().any().any():
+            raise ValueError('Field entries would be removed from Contacts; review them first.')
+        previous = previous.set_index(previous.parcel_id.str.upper())
+        for name in FIELD_COLUMNS[6:]:
             if name in previous:
-                contact.loc[previous.index,name] = previous[name].fillna('')
-        contact = contact.reset_index()
-    contact.to_csv(contact_path,index=False)
+                contact[name] = contact.parcel_id.str.upper().map(previous[name]).fillna('')
+
+    old_blocks = pd.DataFrame() if prior_contacts is None else prior_contacts.copy()
+    contact['dce_block'] = contact.dce_block.fillna('').astype(str).str.strip().str.upper()
+    before = pd.concat([old_blocks, contact], ignore_index=True)
+    before['dce_block'] = before.dce_block.fillna('').astype(str).str.strip().str.upper()
+    invalid = contact.loc[contact.dce_block.astype(str).str.strip().ne('') &
+                          ~contact.dce_block.astype(str).str.strip().str.upper().isin(['A','B','C'])]
+    missing_existing = contact.loc[contact.dce_block.astype(str).str.strip().eq('') &
+                                   (contact.survey_id.astype(str).str.strip().ne('') |
+                                    contact.outcome.isin(['Agreed, but return later',
+                                                        'Incomplete survey','Complete survey']))]
+    if len(invalid) or len(missing_existing):
+        print('DCE assignments needing manual review:',
+              sorted(set(invalid.parcel_id) | set(missing_existing.parcel_id)))
+    def counts(table):
+        valid = table.loc[table.dce_block.isin(['A','B','C'])]
+        groups = (before[['cluster_id','boundary_side']].drop_duplicates()
+                  .set_index(['cluster_id','boundary_side']).index)
+        return (valid.groupby(['cluster_id','boundary_side','dce_block']).size()
+                .unstack(fill_value=0)
+                .reindex(index=groups, columns=['A','B','C'], fill_value=0))
+    print('DCE counts before assignment:')
+    display(counts(before))
+    if dce_ready:
+        current = counts(before).to_dict('index')
+        skip = set(invalid.parcel_id) | set(missing_existing.parcel_id)
+        new = contact.loc[contact.dce_block.astype(str).str.strip().eq('') &
+                          ~contact.parcel_id.isin(skip)].sort_values(
+                              ['cluster_id','boundary_side','draw_order','parcel_id'])
+        for row in new.itertuples():
+            key = (row.cluster_id,row.boundary_side)
+            tally = current.setdefault(key,{'A':0,'B':0,'C':0})
+            least = [block for block in ('A','B','C') if tally[block] == min(tally.values())]
+            tie_seed = int.from_bytes(hashlib.sha256(
+                f'{dce_seed}|{row.cluster_id}|{row.boundary_side}|{row.parcel_id}'.encode()
+            ).digest()[:8], 'big')
+            block = least[int(np.random.default_rng(tie_seed).integers(len(least)))]
+            contact.loc[contact.parcel_id.eq(row.parcel_id),'dce_block'] = block
+            tally[block] += 1
+    print('DCE counts after assignment:')
+    display(counts(pd.concat([old_blocks,contact],ignore_index=True).assign(
+        dce_block=lambda x:x.dce_block.fillna('').astype(str).str.strip().str.upper())))
+    write_book_sheet(contact_path, 'Contacts', contact[FIELD_COLUMNS])
     fielded_ids = set(fielded.parcel_id)
     selected_geo = review.loc[review.parcel_id.isin(fielded_ids)].copy()
     selected_geo.to_crs(4326).to_file(stage_dir / 'selected_parcels.geojson',driver='GeoJSON')
