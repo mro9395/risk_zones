@@ -401,11 +401,12 @@ def save_field_outputs(review, draw, stage_dir, released_ids=None,
                           ~contact.dce_block.astype(str).str.strip().str.upper().isin(['A','B','C'])]
     missing_existing = contact.loc[contact.dce_block.astype(str).str.strip().eq('') &
                                    (contact.survey_id.astype(str).str.strip().ne('') |
-                                    contact.outcome.isin(['Agreed, but return later',
-                                                        'Incomplete survey','Complete survey']))]
-    if len(invalid) or len(missing_existing):
-        print('DCE assignments needing manual review:',
-              sorted(set(invalid.parcel_id) | set(missing_existing.parcel_id)))
+                                    contact.outcome.isin(['Incomplete survey','Complete survey']))]
+    if len(invalid):
+        print('Invalid existing DCE blocks (enter A, B, or C):', sorted(invalid.parcel_id))
+    if len(missing_existing):
+        print('Previously surveyed/contacted rows missing a paper DCE block:',
+              sorted(missing_existing.parcel_id))
     def counts(table):
         valid = table.loc[table.dce_block.isin(['A','B','C'])]
         groups = (before[['cluster_id','boundary_side']].drop_duplicates()
@@ -413,8 +414,18 @@ def save_field_outputs(review, draw, stage_dir, released_ids=None,
         return (valid.groupby(['cluster_id','boundary_side','dce_block']).size()
                 .unstack(fill_value=0)
                 .reindex(index=groups, columns=['A','B','C'], fill_value=0))
+    def summary(table):
+        result = counts(table)
+        groups = [table.cluster_id, table.boundary_side]
+        result['Assigned'] = result[['A','B','C']].sum(axis=1)
+        result['Blank'] = (table.dce_block.eq('').groupby(groups).sum()
+                           .reindex(result.index, fill_value=0))
+        result['Invalid'] = ((~table.dce_block.isin(['','A','B','C']))
+                             .groupby(groups).sum().reindex(result.index, fill_value=0))
+        result['A-C spread'] = result[['A','B','C']].max(axis=1) - result[['A','B','C']].min(axis=1)
+        return result.rename_axis(index=['Cluster','Side'])
     print('DCE counts before assignment:')
-    display(counts(before))
+    display(summary(before))
     if dce_ready:
         current = counts(before).to_dict('index')
         skip = set(invalid.parcel_id) | set(missing_existing.parcel_id)
@@ -431,9 +442,26 @@ def save_field_outputs(review, draw, stage_dir, released_ids=None,
             block = least[int(np.random.default_rng(tie_seed).integers(len(least)))]
             contact.loc[contact.parcel_id.eq(row.parcel_id),'dce_block'] = block
             tally[block] += 1
+    elif contact.dce_block.eq('').any():
+        print('Automatic DCE assignment is off. Set DCE_READY=True after entering paper blocks.')
+    after = pd.concat([old_blocks, contact], ignore_index=True).assign(
+        dce_block=lambda x:x.dce_block.fillna('').astype(str).str.strip().str.upper())
     print('DCE counts after assignment:')
-    display(counts(pd.concat([old_blocks,contact],ignore_index=True).assign(
-        dce_block=lambda x:x.dce_block.fillna('').astype(str).str.strip().str.upper())))
+    after_summary = summary(after)
+    baseline = counts(before)
+    best_spreads = []
+    for key, row in after_summary.iterrows():
+        tally = baseline.loc[key, ['A','B','C']].to_numpy(dtype=int).copy()
+        new_count = int(row['Assigned'] - tally.sum())
+        for _ in range(new_count):
+            tally[np.argmin(tally)] += 1
+        best_spreads.append(int(tally.max() - tally.min()))
+    after_summary['Best spread'] = best_spreads
+    after_summary['At best?'] = after_summary['A-C spread'].eq(after_summary['Best spread'])
+    display(after_summary)
+    if dce_ready and contact.dce_block.eq('').any():
+        print('Still blank because their prior block needs manual entry:',
+              sorted(contact.loc[contact.dce_block.eq(''),'parcel_id']))
     write_book_sheet(contact_path, 'Contacts', contact[FIELD_COLUMNS])
     fielded_ids = set(fielded.parcel_id)
     selected_geo = review.loc[review.parcel_id.isin(fielded_ids)].copy()

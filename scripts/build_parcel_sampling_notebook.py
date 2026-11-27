@@ -103,7 +103,7 @@ display(cluster_summary(review, frame, None, quota_per_side, primary_ids))
 
 md('''## Draw and fieldwork
 
-The workbook `stage1/fieldwork.xlsm` has Contacts and Reserves tabs. Enter your existing paper DCE blocks in Contacts first, then set `DCE_READY=True` and rerun. If a parcel is ineligible, mark the next parcel on the same cluster and side `released=true` in Reserves. With `H` eligible households, interview household number `floor(hh_random × H) + 1` from a fixed listing order.
+The workbook `stage1/fieldwork.xlsm` has Contacts and Reserves tabs. Enter your existing paper DCE blocks in Contacts first, then set `DCE_READY=True` and rerun. The DCE tables show A/B/C, blanks, and whether the final counts are as balanced as possible. If a parcel is ineligible, mark the next parcel on the same cluster and side `released=true` in Reserves. With `H` eligible households, interview household number `floor(hh_random × H) + 1` from a fixed listing order.
 ''')
 
 code('''if RUN_DRAW:
